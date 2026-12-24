@@ -78,6 +78,135 @@ export function formatSemester(raw, lang = 'vi') {
 }
 
 /**
+ * Parses and groups a list of semesters extracted from the FTU QLDT API
+ * into academic-year groups (e.g. "2026 - 2027", "2025 - 2026"), sorted newest year first.
+ *
+ * @param {Array<object>} semesters - Raw ds_hoc_ky items from QLDT API
+ * @param {string} lang - 'vi' or 'en'
+ * @returns {Array<{ yearKey: string, yearStart: number, label: string, semesters: Array<object> }>}
+ */
+export function groupSemestersByAcademicYear(semesters = [], lang = 'vi') {
+  if (!Array.isArray(semesters) || semesters.length === 0) return [];
+
+  const isEn = lang === 'en';
+  const seen = new Set();
+  const groupMap = new Map();
+
+  for (const raw of semesters) {
+    if (!raw) continue;
+    const code = raw.hoc_ky ?? raw.ma_hoc_ky;
+    if (code === undefined || code === null || code === '') continue;
+
+    const codeStr = String(code).trim();
+    if (seen.has(codeStr)) continue;
+    seen.add(codeStr);
+
+    const rawName = String(raw.ten_hoc_ky || '').trim();
+
+    // 1. Determine Academic Year (yearStart - yearEnd)
+    let yearStart = 0;
+    let yearEnd = 0;
+
+    const rangeMatch = rawName.match(/(20\d{2})\s*[-–/]\s*(20\d{2})/);
+    const codeMatch = codeStr.match(/^(20\d{2})([1-9])$/);
+
+    if (rangeMatch) {
+      yearStart = Number(rangeMatch[1]);
+      yearEnd = Number(rangeMatch[2]);
+    } else if (codeMatch) {
+      yearStart = Number(codeMatch[1]);
+      yearEnd = yearStart + 1;
+    } else {
+      const singleYear = rawName.match(/\b(20\d{2})\b/);
+      if (singleYear) {
+        yearStart = Number(singleYear[1]);
+        yearEnd = yearStart + 1;
+      }
+    }
+
+    const yearKey = yearStart ? `${yearStart}-${yearEnd}` : 'other';
+    const yearLabel = yearStart
+      ? (isEn ? `Academic Year ${yearStart} - ${yearEnd}` : `Năm học ${yearStart} - ${yearEnd}`)
+      : (isEn ? 'Other Semesters' : 'Học kỳ khác');
+
+    // 2. Determine Semester Number & Clean Display Name inside the year group
+    let semNum = codeMatch ? Number(codeMatch[2]) : null;
+    if (semNum === null) {
+      const numMatch = rawName.match(/(?:Học\s*kỳ|Semester|HK|Sem)\s*(\d+)/i);
+      if (numMatch) semNum = Number(numMatch[1]);
+    }
+
+    let displayName = '';
+    if (isEn) {
+      if (semNum === 3 || /hè|summer/i.test(rawName)) {
+        displayName = 'Semester 3 (Summer)';
+      } else if (semNum) {
+        displayName = `Semester ${semNum}`;
+      } else {
+        displayName = formatSemester(raw, 'en');
+      }
+    } else {
+      // Strip redundant academic year suffix from raw Vietnamese name if present
+      const stripped = rawName
+        .replace(/[-–,]?\s*Năm\s*học\s*20\d{2}\s*[-–/]\s*20\d{2}/gi, '')
+        .replace(/\(\s*20\d{2}\s*[-–/]\s*20\d{2}\s*\)/g, '')
+        .replace(/\s*[-–]\s*$/, '')
+        .trim();
+
+      if (stripped) {
+        displayName = stripped;
+      } else if (semNum === 3) {
+        displayName = 'Học kỳ 3 (Hè)';
+      } else if (semNum) {
+        displayName = `Học kỳ ${semNum}`;
+      } else {
+        displayName = formatSemester(raw, 'vi');
+      }
+    }
+
+    // 3. Optional date range string
+    const startDate = raw.ngay_bat_dau_hk || raw.ngay_bat_dau || '';
+    const endDate = raw.ngay_ket_thuc_hk || raw.ngay_ket_thuc || '';
+    const dateRange = startDate && endDate ? `${startDate} - ${endDate}` : (startDate || endDate || '');
+
+    if (!groupMap.has(yearKey)) {
+      groupMap.set(yearKey, {
+        yearKey,
+        yearStart,
+        label: yearLabel,
+        semesters: []
+      });
+    }
+
+    groupMap.get(yearKey).semesters.push({
+      ...raw,
+      hoc_ky: code,
+      hoc_ky_str: codeStr,
+      semNum: semNum ?? 99,
+      displayName,
+      shortCode: formatSemester(raw, lang),
+      dateRange
+    });
+  }
+
+  // Sort groups: newest academic year first; unknown/other at the bottom
+  const groups = Array.from(groupMap.values()).sort((a, b) => {
+    if (a.yearStart !== b.yearStart) return b.yearStart - a.yearStart;
+    return a.yearKey.localeCompare(b.yearKey);
+  });
+
+  // Within each academic year, sort semesters chronologically (HK 1 -> HK 2 -> HK 3)
+  groups.forEach(group => {
+    group.semesters.sort((a, b) => {
+      if (a.semNum !== b.semNum) return a.semNum - b.semNum;
+      return String(a.hoc_ky).localeCompare(String(b.hoc_ky));
+    });
+  });
+
+  return groups;
+}
+
+/**
  * Normalizes and truncates room strings.
  * Isolates and highlights the room number (alphanumeric suffix).
  * Examples:

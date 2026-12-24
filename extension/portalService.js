@@ -178,8 +178,31 @@ async function fetchWithAutoRelogin(url, body, currentToken) {
   return { res, token };
 }
 
+function normalizeSemesterItem(hk, currentHk) {
+  const code = hk.hoc_ky ?? hk.ma_hoc_ky;
+  return {
+    hoc_ky: code,
+    ten_hoc_ky: hk.ten_hoc_ky || `Học kỳ ${code}`,
+    ngay_bat_dau_hk: hk.ngay_bat_dau_hk || hk.ngay_bat_dau || '',
+    ngay_ket_thuc_hk: hk.ngay_ket_thuc_hk || hk.ngay_ket_thuc || '',
+    is_current: currentHk !== null && currentHk !== undefined && String(code) === String(currentHk)
+  };
+}
+
 export async function getActiveSemesterInfo(token) {
-  const { res } = await fetchWithAutoRelogin(`${BASE_URL}/api/sch/w-locdshockytkbuser`, {}, token);
+  const payload = {
+    filter: { is_tieng_anh: null },
+    additional: {
+      paging: { limit: 100, page: 1 },
+      ordering: [{ name: null, order_type: 1 }]
+    }
+  };
+
+  let { res } = await fetchWithAutoRelogin(`${BASE_URL}/api/sch/w-locdshockytkbuser`, payload, token);
+  if (!res.ok) {
+    // Fallback to empty body for portal variants that reject filter/additional
+    ({ res } = await fetchWithAutoRelogin(`${BASE_URL}/api/sch/w-locdshockytkbuser`, {}, token));
+  }
   if (!res.ok) throw new Error(`Failed to fetch semester info (HTTP ${res.status})`);
   const json = await res.json();
   const semData = json.data || json;
@@ -191,17 +214,39 @@ export async function getActiveSemesterInfo(token) {
   }
 
   const currentHk = semData.hoc_ky_theo_ngay_hien_tai || semData.hoc_ky || 20261;
-  const list = Array.isArray(semData.ds_hoc_ky) ? semData.ds_hoc_ky : (Array.isArray(semData.list_hoc_ky) ? semData.list_hoc_ky : []);
-  
-  let found = list.find(hk => hk.hoc_ky === currentHk);
+  const rawList = Array.isArray(semData.ds_hoc_ky)
+    ? semData.ds_hoc_ky
+    : (Array.isArray(semData.list_hoc_ky) ? semData.list_hoc_ky : []);
+
+  const list = rawList
+    .filter(item => item && (item.hoc_ky !== undefined || item.ma_hoc_ky !== undefined))
+    .map(item => normalizeSemesterItem(item, currentHk));
+
+  let found = list.find(hk => String(hk.hoc_ky) === String(currentHk));
   if (!found && list.length > 0) {
     found = list[0];
   }
+
   return {
     hoc_ky: currentHk || found?.hoc_ky || 20261,
+    current_hoc_ky: currentHk || found?.hoc_ky || 20261,
     ten_hoc_ky: found?.ten_hoc_ky || `Học kỳ ${currentHk || 20261}`,
+    ngay_bat_dau_hk: found?.ngay_bat_dau_hk || '',
+    ngay_ket_thuc_hk: found?.ngay_ket_thuc_hk || '',
     list
   };
+}
+
+export function generateDefaultFtuSemesters() {
+  return [
+    { hoc_ky: 20262, ten_hoc_ky: 'Học kỳ 2 - Năm học 2026 - 2027', ngay_bat_dau_hk: '01/02/2027', ngay_ket_thuc_hk: '20/06/2027', is_current: false },
+    { hoc_ky: 20261, ten_hoc_ky: 'Học kỳ 1 - Năm học 2026 - 2027', ngay_bat_dau_hk: '07/09/2026', ngay_ket_thuc_hk: '24/01/2027', is_current: true },
+    { hoc_ky: 20253, ten_hoc_ky: 'Học kỳ 3 (Hè) - Năm học 2025 - 2026', ngay_bat_dau_hk: '22/06/2026', ngay_ket_thuc_hk: '16/08/2026', is_current: false },
+    { hoc_ky: 20252, ten_hoc_ky: 'Học kỳ 2 - Năm học 2025 - 2026', ngay_bat_dau_hk: '02/02/2026', ngay_ket_thuc_hk: '21/06/2026', is_current: false },
+    { hoc_ky: 20251, ten_hoc_ky: 'Học kỳ 1 - Năm học 2025 - 2026', ngay_bat_dau_hk: '08/09/2025', ngay_ket_thuc_hk: '25/01/2026', is_current: false },
+    { hoc_ky: 20242, ten_hoc_ky: 'Học kỳ 2 - Năm học 2024 - 2025', ngay_bat_dau_hk: '03/02/2025', ngay_ket_thuc_hk: '22/06/2025', is_current: false },
+    { hoc_ky: 20241, ten_hoc_ky: 'Học kỳ 1 - Năm học 2024 - 2025', ngay_bat_dau_hk: '09/09/2024', ngay_ket_thuc_hk: '26/01/2025', is_current: false }
+  ];
 }
 
 export async function getActiveSemester(token) {
@@ -247,9 +292,16 @@ export async function getSchedule(token, hoc_ky) {
  * Generates a realistic FTU semester schedule spanning 20 academic weeks.
  * Used for development previews and offline fallback when student credentials aren't configured yet.
  */
-export function generateDefaultFtuSchedule() {
+export function generateDefaultFtuSchedule(hocKy = 20261) {
   const weeks = [];
-  const baseStart = new Date(2026, 8, 7); // Monday, September 7, 2026
+  const codeStr = String(hocKy || 20261);
+  const yearNum = Number(codeStr.slice(0, 4)) || 2026;
+  const semDigit = Number(codeStr.slice(4, 5)) || 1;
+  const baseStart = semDigit === 2
+    ? new Date(yearNum + 1, 1, 2) // Early Feb of next calendar year
+    : semDigit === 3
+      ? new Date(yearNum + 1, 5, 22) // Late June summer semester
+      : new Date(yearNum, 8, 7); // Early Sept of academic year start
 
   const standardScheduleTemplate = [
     {
@@ -360,7 +412,7 @@ export function generateDefaultFtuSchedule() {
 
   return {
     ds_tuan_tkb: weeks,
-    hoc_ky: 20261
+    hoc_ky: Number(hocKy) || 20261
   };
 }
 

@@ -7,6 +7,7 @@ import {
   getStoredPortalCredentials,
   portalLogin,
   generateDefaultFtuSchedule,
+  generateDefaultFtuSemesters,
   getExamSemesters,
   getExamSchedule,
   getAllExamSchedules,
@@ -42,6 +43,7 @@ import {
 
 import {
   formatSemester,
+  groupSemestersByAcademicYear,
   normalizeRoom,
   mapSession,
   sanitizeScheduleItem,
@@ -64,6 +66,10 @@ let state = {
   portalProfile: null,
   portalVerification: null,
   semesterInfo: null,
+  semesterList: [],
+  currentPortalHocKy: null,
+  isSemesterListFromPortal: false,
+  isSwitchingSemester: false,
   scheduleData: null,
   selectedWeekIndex: 0,
   theme: 'light',
@@ -80,6 +86,24 @@ let state = {
   customMidtermExams: [],
   examTuitionNotice: ''
 };
+
+/**
+ * Safely updates the top bar semester chip label and tooltip without overwriting its chevron icon.
+ */
+function updateSemesterChipUI() {
+  const chip = document.getElementById('active_semester_chip');
+  const label = document.getElementById('active_semester_chip_label');
+  const lang = getLang();
+  const text = formatSemester(state.semesterInfo || { hoc_ky: 20261 }, lang);
+  if (label) {
+    label.textContent = text;
+  } else if (chip) {
+    chip.textContent = text;
+  }
+  if (chip) {
+    chip.title = `${t('semester_switcher_tooltip')} (${state.semesterInfo?.ten_hoc_ky || text})`;
+  }
+}
 
 /**
  * Formats a last sync timestamp with friendly date, time, and relative duration.
@@ -300,14 +324,23 @@ async function loadStoredPreferences() {
         if (res.studentProfile) state.portalProfile = res.studentProfile;
         if (res.portalVerification) state.portalVerification = res.portalVerification;
 
+        // Restore cached semester list & selected semester
+        if (Array.isArray(res.semesterList) && res.semesterList.length > 0) {
+          state.semesterList = res.semesterList;
+          state.isSemesterListFromPortal = Boolean(res.isSemesterListFromPortal);
+        }
+        if (res.currentPortalHocKy) {
+          state.currentPortalHocKy = res.currentPortalHocKy;
+        }
+
         // Restore cached schedule if available so UI renders immediately
         if (res.cachedSchedule && res.cachedSchedule.ds_tuan_tkb) {
           if (res.semesterInfo) state.semesterInfo = res.semesterInfo;
-          state.scheduleData = sanitizeScheduleData(res.cachedSchedule, state.semesterInfo, getLang());
-          const chip = document.getElementById('active_semester_chip');
-          if (chip && state.semesterInfo) {
-            chip.textContent = formatSemester(state.semesterInfo, getLang());
+          if (!state.semesterList.length && Array.isArray(state.semesterInfo?.list) && state.semesterInfo.list.length > 0) {
+            state.semesterList = state.semesterInfo.list;
           }
+          state.scheduleData = sanitizeScheduleData(res.cachedSchedule, state.semesterInfo, getLang());
+          updateSemesterChipUI();
           renderTodayView();
           populateWeekSelector();
           renderWeekView(state.selectedWeekIndex);
@@ -386,6 +419,9 @@ async function loadStoredPreferences() {
           'portalVerification',
           'cachedSchedule',
           'semesterInfo',
+          'semesterList',
+          'currentPortalHocKy',
+          'isSemesterListFromPortal',
           'lastSyncTimestamp',
           'lastSyncInfo',
           'cachedExams',
@@ -469,32 +505,40 @@ async function runInitialConnectionCheck() {
 }
 
 /**
- * Loads and caches the active semester schedule from Portal REST APIs.
- * Automatically handles cached data, live re-login, and demo fallback.
+ * Loads and caches the active or user-selected semester schedule from Portal REST APIs.
+ * Automatically handles cached data, live re-login, semester switching, and demo fallback.
  */
-async function loadScheduleData(forceRefresh = false) {
+async function loadScheduleData(forceRefresh = false, targetHocKy = null) {
   const weekSelect = document.getElementById('select_week_dropdown');
-  if (weekSelect && (!state.scheduleData || forceRefresh)) {
+  if (weekSelect && (!state.scheduleData || forceRefresh || targetHocKy !== null)) {
     weekSelect.innerHTML = `<option value="-1">⏳ ${t('loading_schedule') || 'Đang tải lịch học từ FTU...'}</option>`;
   }
 
-  // 1. Try to restore from cachedSchedule first if not forcing refresh
-  if (!forceRefresh && !state.scheduleData) {
+  // 1. Try to restore from cachedSchedule first if not forcing refresh or switching semesters
+  if (!forceRefresh && targetHocKy === null && !state.scheduleData) {
     const cached = await new Promise(resolve => {
       if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-        chrome.storage.local.get(['cachedSchedule', 'semesterInfo'], resolve);
+        chrome.storage.local.get(['cachedSchedule', 'semesterInfo', 'semesterList', 'currentPortalHocKy', 'isSemesterListFromPortal'], resolve);
       } else {
         resolve({});
       }
     });
 
+    if (Array.isArray(cached.semesterList) && cached.semesterList.length > 0) {
+      state.semesterList = cached.semesterList;
+      state.isSemesterListFromPortal = Boolean(cached.isSemesterListFromPortal);
+    }
+    if (cached.currentPortalHocKy) {
+      state.currentPortalHocKy = cached.currentPortalHocKy;
+    }
+
     if (cached.cachedSchedule && cached.cachedSchedule.ds_tuan_tkb) {
       if (cached.semesterInfo) state.semesterInfo = cached.semesterInfo;
-      state.scheduleData = sanitizeScheduleData(cached.cachedSchedule, state.semesterInfo, getLang());
-      const chip = document.getElementById('active_semester_chip');
-      if (chip && state.semesterInfo) {
-        chip.textContent = formatSemester(state.semesterInfo, getLang());
+      if (!state.semesterList.length && Array.isArray(state.semesterInfo?.list) && state.semesterInfo.list.length > 0) {
+        state.semesterList = state.semesterInfo.list;
       }
+      state.scheduleData = sanitizeScheduleData(cached.cachedSchedule, state.semesterInfo, getLang());
+      updateSemesterChipUI();
       renderTodayView();
       populateWeekSelector();
       renderWeekView(state.selectedWeekIndex);
@@ -513,16 +557,45 @@ async function loadScheduleData(forceRefresh = false) {
         token = session.token;
         state.portalProfile = session.profile || state.portalProfile;
         updateAccountCardsUI(Boolean(state.googleAccount), true);
-        renderConnectionIndicators(state.googleAccount ? 'ok' : 'err', 'ok');
+        renderConnectionIndicators('ok', state.googleAccount ? 'ok' : 'err');
       }
     }
 
     if (token) {
-      state.semesterInfo = await getActiveSemesterInfo(token);
-      const chip = document.getElementById('active_semester_chip');
-      if (chip && state.semesterInfo) {
-        chip.textContent = formatSemester(state.semesterInfo, getLang());
+      // Refresh semester list from QLDT API if not yet loaded from portal or on forceRefresh
+      const hadPortalList = state.isSemesterListFromPortal;
+      let portalSemInfo = null;
+      if (!hadPortalList || !state.semesterList.length || (forceRefresh && targetHocKy === null)) {
+        portalSemInfo = await getActiveSemesterInfo(token);
+        if (Array.isArray(portalSemInfo.list) && portalSemInfo.list.length > 0) {
+          state.semesterList = portalSemInfo.list;
+          state.isSemesterListFromPortal = true;
+        }
+        state.currentPortalHocKy = portalSemInfo.current_hoc_ky || portalSemInfo.hoc_ky;
       }
+
+      // Resolve which semester to load: explicit target -> previously selected portal semester -> portal active default
+      const resolvedHocKy = targetHocKy !== null
+        ? targetHocKy
+        : (hadPortalList && state.semesterInfo?.hoc_ky
+            ? state.semesterInfo.hoc_ky
+            : (portalSemInfo?.hoc_ky || state.currentPortalHocKy || state.semesterInfo?.hoc_ky || 20261));
+
+      const matchedFromList = (state.semesterList || []).find(s => String(s.hoc_ky) === String(resolvedHocKy));
+      state.semesterInfo = matchedFromList
+        ? {
+            ...matchedFromList,
+            current_hoc_ky: state.currentPortalHocKy || portalSemInfo?.current_hoc_ky || matchedFromList.hoc_ky,
+            list: state.semesterList
+          }
+        : (portalSemInfo || {
+            hoc_ky: resolvedHocKy,
+            current_hoc_ky: state.currentPortalHocKy || resolvedHocKy,
+            ten_hoc_ky: `Học kỳ ${resolvedHocKy}`,
+            list: state.semesterList
+          });
+
+      updateSemesterChipUI();
 
       const rawSchedule = await getSchedule(token, state.semesterInfo.hoc_ky);
       state.scheduleData = sanitizeScheduleData(rawSchedule, state.semesterInfo, getLang());
@@ -532,7 +605,10 @@ async function loadScheduleData(forceRefresh = false) {
         chrome.storage.local.set({
           portalVerification: state.portalVerification,
           cachedSchedule: state.scheduleData,
-          semesterInfo: state.semesterInfo
+          semesterInfo: state.semesterInfo,
+          semesterList: state.semesterList,
+          currentPortalHocKy: state.currentPortalHocKy,
+          isSemesterListFromPortal: state.isSemesterListFromPortal
         });
       }
 
@@ -547,13 +623,22 @@ async function loadScheduleData(forceRefresh = false) {
     updateVerificationUI(false);
   }
 
-  // 3. Fallback: If no live data and no cache (e.g. preview mode or first run without credentials)
-  if (!state.scheduleData || !state.scheduleData.ds_tuan_tkb) {
-    const rawSchedule = generateDefaultFtuSchedule();
-    state.semesterInfo = { hoc_ky: 20261, ten_hoc_ky: 'Học kỳ 1 (2026 - 2027)' };
+  // 3. Fallback: If no live portal token (e.g. preview mode or first run without credentials)
+  if (!state.scheduleData || !state.scheduleData.ds_tuan_tkb || targetHocKy !== null) {
+    if (!state.semesterList || state.semesterList.length === 0) {
+      state.semesterList = generateDefaultFtuSemesters();
+      state.currentPortalHocKy = 20261;
+      state.isSemesterListFromPortal = false;
+    }
+    const fallbackCode = targetHocKy !== null ? targetHocKy : (state.semesterInfo?.hoc_ky || 20261);
+    const matched = state.semesterList.find(s => String(s.hoc_ky) === String(fallbackCode)) || state.semesterList[0];
+    state.semesterInfo = {
+      ...(matched || { hoc_ky: fallbackCode, ten_hoc_ky: `Học kỳ ${fallbackCode}` }),
+      list: state.semesterList
+    };
+    const rawSchedule = generateDefaultFtuSchedule(state.semesterInfo.hoc_ky);
     state.scheduleData = sanitizeScheduleData(rawSchedule, state.semesterInfo, getLang());
-    const chip = document.getElementById('active_semester_chip');
-    if (chip) chip.textContent = formatSemester(state.semesterInfo, getLang());
+    updateSemesterChipUI();
 
     renderTodayView();
     populateWeekSelector();
@@ -699,35 +784,43 @@ function formatDateShort(dateStr) {
  */
 function populateWeekSelector() {
   const select = document.getElementById('select_week_dropdown');
+  const subtitle = document.getElementById('week_range_subtitle');
   if (!select || !state.scheduleData || !state.scheduleData.ds_tuan_tkb) return;
 
   select.innerHTML = '';
   const weeks = state.scheduleData.ds_tuan_tkb;
+  if (weeks.length === 0) {
+    const opt = document.createElement('option');
+    opt.value = '-1';
+    opt.textContent = t('no_weeks_in_semester');
+    select.appendChild(opt);
+    state.selectedWeekIndex = 0;
+    if (subtitle) subtitle.textContent = '--';
+    return;
+  }
+
   const now = new Date();
   now.setHours(0, 0, 0, 0);
 
-  let defaultIdx = 0;
-  let minDiff = Infinity;
+  let exactMatchIdx = -1;
+  let firstNonEmptyIdx = -1;
 
   weeks.forEach((week, idx) => {
     const rawStart = week.ngay_bat_dau || week.ngay_bd || week.tu_ngay || '';
     const rawEnd = week.ngay_ket_thuc || week.ngay_kt || week.den_ngay || '';
     const startStr = String(rawStart).split('T')[0];
     const endStr = String(rawEnd).split('T')[0];
-    
+
     const s = parseDate(startStr);
     const e = parseDate(endStr);
 
-    if (s && e) {
-      if (now >= s && now <= e) {
-        defaultIdx = idx;
-      } else {
-        const diff = Math.min(Math.abs(now.getTime() - s.getTime()), Math.abs(now.getTime() - e.getTime()));
-        if (diff < minDiff && now >= s) {
-          minDiff = diff;
-          defaultIdx = idx;
-        }
-      }
+    if (s && e && now >= s && now <= e) {
+      exactMatchIdx = idx;
+    }
+
+    const weekClasses = week.ds_thoi_khoa_bieu || week.ds_tkb || week.tkb || [];
+    if (firstNonEmptyIdx === -1 && weekClasses.length > 0) {
+      firstNonEmptyIdx = idx;
     }
 
     const opt = document.createElement('option');
@@ -736,6 +829,7 @@ function populateWeekSelector() {
     select.appendChild(opt);
   });
 
+  const defaultIdx = exactMatchIdx !== -1 ? exactMatchIdx : (firstNonEmptyIdx !== -1 ? firstNonEmptyIdx : 0);
   state.selectedWeekIndex = defaultIdx;
   select.value = defaultIdx;
   updateWeekSubtitle(defaultIdx);
@@ -1341,10 +1435,11 @@ function updateI18nLabels() {
   if (inputStudentId) inputStudentId.placeholder = t('student_id_placeholder');
   if (inputPw) inputPw.placeholder = t('password_placeholder');
 
-  // Active Semester Chip
-  const semChip = document.getElementById('active_semester_chip');
-  if (semChip) {
-    semChip.textContent = formatSemester(state.semesterInfo || { hoc_ky: 20261 }, current);
+  // Active Semester Chip & Semester Switcher Modal
+  updateSemesterChipUI();
+  const semModal = document.getElementById('modal_semester_switcher');
+  if (semModal && semModal.style.display === 'flex') {
+    renderSemesterSwitcherList();
   }
 
   // Update account cards and badges
@@ -1388,6 +1483,9 @@ function bindUIEvents() {
   document.querySelectorAll('.nav-btn').forEach(btn => {
     btn.onclick = () => switchView(btn.dataset.view);
   });
+
+  // Centered Semester Switcher Modal
+  bindSemesterSwitcherEvents();
 
   // Theme & Lang Quick Buttons & Expand Full Window Button
   const btnOpenTab = document.getElementById('btn_open_tab');
@@ -2432,4 +2530,314 @@ async function initUpdateNotificationSystem() {
   // Run initial automatic check (respects opt-out and dismissal)
   await checkAndShowUpdateNotification(false);
 }
+
+/**
+ * =========================================================================
+ * Centered Semester Switcher Popup Modal (Grouped by Academic Years)
+ * =========================================================================
+ */
+function bindSemesterSwitcherEvents() {
+  const triggerChip = document.getElementById('active_semester_chip');
+  const modal = document.getElementById('modal_semester_switcher');
+  const btnClose = document.getElementById('btn_close_semester_modal');
+  const btnCloseDot = document.getElementById('btn_close_semester_modal_dot');
+  const btnRefresh = document.getElementById('btn_refresh_semester_list');
+  const btnJumpCurrent = document.getElementById('btn_jump_current_semester');
+
+  if (triggerChip) {
+    triggerChip.onclick = () => openSemesterSwitcherModal();
+  }
+  if (btnClose) {
+    btnClose.onclick = () => closeSemesterSwitcherModal();
+  }
+  if (btnCloseDot) {
+    btnCloseDot.onclick = () => closeSemesterSwitcherModal();
+  }
+  if (btnRefresh) {
+    btnRefresh.onclick = () => refreshSemesterListFromPortal(true);
+  }
+  if (btnJumpCurrent) {
+    btnJumpCurrent.onclick = async () => {
+      if (!state.currentPortalHocKy) return;
+      const target = (state.semesterList || []).find(s => String(s.hoc_ky) === String(state.currentPortalHocKy))
+        || { hoc_ky: state.currentPortalHocKy, ten_hoc_ky: `Học kỳ ${state.currentPortalHocKy}` };
+      await handleSelectSemester(target);
+    };
+  }
+  if (modal) {
+    modal.onclick = (e) => {
+      if (e.target === modal) closeSemesterSwitcherModal();
+    };
+  }
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && modal && modal.style.display === 'flex') {
+      closeSemesterSwitcherModal();
+    }
+  });
+}
+
+function openSemesterSwitcherModal() {
+  const modal = document.getElementById('modal_semester_switcher');
+  const triggerChip = document.getElementById('active_semester_chip');
+  if (!modal) return;
+
+  modal.style.display = 'flex';
+  if (triggerChip) triggerChip.setAttribute('aria-expanded', 'true');
+
+  // Render immediately from state/cache, then fetch live QLDT semester list if not yet fetched
+  if (state.semesterList && state.semesterList.length > 0) {
+    renderSemesterSwitcherList();
+  }
+
+  if (!state.isSemesterListFromPortal) {
+    refreshSemesterListFromPortal(false);
+  }
+}
+
+function closeSemesterSwitcherModal() {
+  const modal = document.getElementById('modal_semester_switcher');
+  const triggerChip = document.getElementById('active_semester_chip');
+  if (modal) modal.style.display = 'none';
+  if (triggerChip) triggerChip.setAttribute('aria-expanded', 'false');
+}
+
+async function refreshSemesterListFromPortal(force = false) {
+  const listContainer = document.getElementById('semester_switcher_list');
+  const btnRefresh = document.getElementById('btn_refresh_semester_list');
+
+  if (btnRefresh) btnRefresh.classList.add('spinning');
+  if (listContainer && (!state.semesterList || state.semesterList.length === 0)) {
+    listContainer.innerHTML = `
+      <div class="semester-loading-state">
+        <span style="font-size:18px;">⏳</span>
+        <span>${t('semester_loading')}</span>
+      </div>
+    `;
+  }
+
+  try {
+    let token = state.portalToken;
+    if (!token) {
+      const session = await getSessionToken(force);
+      if (session && session.success && session.token) {
+        state.portalToken = session.token;
+        token = session.token;
+        state.portalProfile = session.profile || state.portalProfile;
+      }
+    }
+
+    if (token) {
+      const info = await getActiveSemesterInfo(token);
+      if (Array.isArray(info.list) && info.list.length > 0) {
+        state.semesterList = info.list;
+        state.isSemesterListFromPortal = true;
+        state.currentPortalHocKy = info.current_hoc_ky || info.hoc_ky;
+
+        if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+          chrome.storage.local.set({
+            semesterList: state.semesterList,
+            currentPortalHocKy: state.currentPortalHocKy,
+            isSemesterListFromPortal: true
+          });
+        }
+      }
+    } else if (!state.semesterList || state.semesterList.length === 0) {
+      // Offline / preview fallback when no portal credentials are configured yet
+      state.semesterList = generateDefaultFtuSemesters();
+      state.currentPortalHocKy = 20261;
+      state.isSemesterListFromPortal = false;
+    }
+  } catch (err) {
+    console.warn('[Semester Switcher] Failed to refresh semester list from QLDT:', err);
+    if (!state.semesterList || state.semesterList.length === 0) {
+      state.semesterList = generateDefaultFtuSemesters();
+      state.currentPortalHocKy = 20261;
+      state.isSemesterListFromPortal = false;
+    }
+  } finally {
+    if (btnRefresh) btnRefresh.classList.remove('spinning');
+    renderSemesterSwitcherList();
+  }
+}
+
+function renderSemesterSwitcherList() {
+  const container = document.getElementById('semester_switcher_list');
+  const metaEl = document.getElementById('semester_switcher_meta');
+  const btnJumpCurrent = document.getElementById('btn_jump_current_semester');
+  if (!container) return;
+
+  const lang = getLang();
+  const activeCode = String(state.semesterInfo?.hoc_ky ?? '');
+  const currentPortalCode = String(state.currentPortalHocKy ?? state.semesterInfo?.current_hoc_ky ?? '');
+  const groups = groupSemestersByAcademicYear(state.semesterList || [], lang);
+
+  if (metaEl) {
+    const total = (state.semesterList || []).length;
+    metaEl.textContent = total > 0
+      ? `QLDT FTU • ${total} ${t('semester_count_label')}`
+      : 'QLDT FTU';
+  }
+
+  if (btnJumpCurrent) {
+    const shouldShowJump = Boolean(currentPortalCode && activeCode && currentPortalCode !== activeCode);
+    btnJumpCurrent.style.display = shouldShowJump ? 'inline-block' : 'none';
+  }
+
+  container.innerHTML = '';
+
+  if (groups.length === 0) {
+    container.innerHTML = `
+      <div class="semester-empty-state">
+        <span style="font-size:20px;">📅</span>
+        <span>${t('semester_empty')}</span>
+        <button type="button" id="btn_retry_semester_list" class="btn btn-outline btn-sm">${t('semester_refresh')}</button>
+      </div>
+    `;
+    const retryBtn = document.getElementById('btn_retry_semester_list');
+    if (retryBtn) retryBtn.onclick = () => refreshSemesterListFromPortal(true);
+    return;
+  }
+
+  groups.forEach((group) => {
+    const groupEl = document.createElement('section');
+    groupEl.className = 'semester-year-group';
+
+    const headerEl = document.createElement('div');
+    headerEl.className = 'semester-year-header';
+
+    const yearLabelEl = document.createElement('span');
+    yearLabelEl.className = 'semester-year-label';
+    yearLabelEl.textContent = group.label;
+
+    const yearLineEl = document.createElement('span');
+    yearLineEl.className = 'semester-year-line';
+    yearLineEl.setAttribute('aria-hidden', 'true');
+
+    const yearCountEl = document.createElement('span');
+    yearCountEl.className = 'semester-year-count';
+    yearCountEl.textContent = `${group.semesters.length} ${t('semester_count_label')}`;
+
+    headerEl.append(yearLabelEl, yearLineEl, yearCountEl);
+    groupEl.appendChild(headerEl);
+
+    const listEl = document.createElement('div');
+    listEl.className = 'semester-items-list';
+
+    group.semesters.forEach((sem) => {
+      const isSelected = String(sem.hoc_ky) === activeCode;
+      const isCurrentPortal = Boolean(sem.is_current || (currentPortalCode && String(sem.hoc_ky) === currentPortalCode));
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `semester-item-btn${isSelected ? ' active' : ''}`;
+      btn.disabled = state.isSwitchingSemester;
+      btn.dataset.hocKy = String(sem.hoc_ky);
+
+      const infoEl = document.createElement('div');
+      infoEl.className = 'semester-item-info';
+
+      const titleRowEl = document.createElement('div');
+      titleRowEl.className = 'semester-item-title-row';
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'semester-item-name';
+      nameEl.textContent = sem.displayName;
+      titleRowEl.appendChild(nameEl);
+
+      if (isCurrentPortal) {
+        const curTagEl = document.createElement('span');
+        curTagEl.className = 'semester-current-tag';
+        curTagEl.textContent = t('semester_current_badge');
+        titleRowEl.appendChild(curTagEl);
+      }
+
+      infoEl.appendChild(titleRowEl);
+
+      if (sem.dateRange) {
+        const datesEl = document.createElement('span');
+        datesEl.className = 'semester-item-dates';
+        datesEl.textContent = sem.dateRange;
+        infoEl.appendChild(datesEl);
+      }
+
+      const rightEl = document.createElement('div');
+      rightEl.className = 'semester-item-right';
+
+      const codeEl = document.createElement('span');
+      codeEl.className = 'semester-item-code';
+      codeEl.textContent = sem.shortCode;
+      rightEl.appendChild(codeEl);
+
+      if (isSelected) {
+        const checkEl = document.createElement('span');
+        checkEl.className = 'semester-item-check';
+        checkEl.setAttribute('aria-hidden', 'true');
+        checkEl.textContent = '✓';
+        rightEl.appendChild(checkEl);
+      }
+
+      btn.append(infoEl, rightEl);
+      btn.onclick = () => handleSelectSemester(sem);
+      listEl.appendChild(btn);
+    });
+
+    groupEl.appendChild(listEl);
+    container.appendChild(groupEl);
+  });
+
+  // Smoothly keep the selected semester visible inside the scrollable list
+  const activeBtn = container.querySelector('.semester-item-btn.active');
+  if (activeBtn && typeof activeBtn.scrollIntoView === 'function') {
+    activeBtn.scrollIntoView({ block: 'nearest' });
+  }
+}
+
+async function handleSelectSemester(semesterObj) {
+  if (!semesterObj || state.isSwitchingSemester) return;
+  const targetHocKy = semesterObj.hoc_ky;
+
+  // If already selected, simply close the popup
+  if (state.semesterInfo && String(state.semesterInfo.hoc_ky) === String(targetHocKy)) {
+    closeSemesterSwitcherModal();
+    return;
+  }
+
+  state.isSwitchingSemester = true;
+  renderSemesterSwitcherList();
+
+  try {
+    state.semesterInfo = {
+      ...semesterObj,
+      current_hoc_ky: state.currentPortalHocKy || semesterObj.current_hoc_ky || targetHocKy,
+      list: state.semesterList
+    };
+    updateSemesterChipUI();
+
+    await loadScheduleData(true, targetHocKy);
+
+    // Also sync exam semester dropdown if the newly chosen semester exists in examSemesters
+    const selectExamSem = document.getElementById('select_exam_semester');
+    if (selectExamSem && state.examSemesters && state.examSemesters.length > 0) {
+      const matchingExamSem = state.examSemesters.find(s => String(s.hoc_ky) === String(targetHocKy));
+      if (matchingExamSem) {
+        selectExamSem.value = String(matchingExamSem.hoc_ky);
+        if (state.activeView === 'view_schedule' && state.scheduleSubView === 'exams') {
+          loadExamScheduleData(false, matchingExamSem.hoc_ky);
+        }
+      }
+    }
+
+    closeSemesterSwitcherModal();
+  } catch (err) {
+    console.warn('[Semester Switcher] Error switching semester:', err);
+  } finally {
+    state.isSwitchingSemester = false;
+    const modal = document.getElementById('modal_semester_switcher');
+    if (modal && modal.style.display === 'flex') {
+      renderSemesterSwitcherList();
+    }
+  }
+}
+
 

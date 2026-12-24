@@ -191,7 +191,16 @@ export const dict = {
     current_version: "Current Version",
     latest_version: "Latest Version",
     session_prefix: "Session",
-    semester_prefix: "Sem"
+    semester_prefix: "Sem",
+    semester_switcher_title: "Select Semester",
+    semester_switcher_tooltip: "Switch semester",
+    semester_current_badge: "Current",
+    semester_loading: "Loading semesters from QLDT...",
+    semester_empty: "No semesters found from portal.",
+    semester_refresh: "Refresh",
+    semester_jump_current: "Back to Current",
+    semester_count_label: "semesters",
+    no_weeks_in_semester: "No timetable data for this semester."
   },
 
   vi: {
@@ -386,7 +395,16 @@ export const dict = {
     current_version: "Phiên bản hiện tại",
     latest_version: "Phiên bản mới nhất",
     session_prefix: "Ca",
-    semester_prefix: "HK"
+    semester_prefix: "HK",
+    semester_switcher_title: "Chọn học kỳ",
+    semester_switcher_tooltip: "Chuyển đổi học kỳ",
+    semester_current_badge: "Hiện tại",
+    semester_loading: "Đang tải danh sách học kỳ từ QLDT...",
+    semester_empty: "Không tìm thấy danh sách học kỳ nào.",
+    semester_refresh: "Làm mới",
+    semester_jump_current: "Về kỳ hiện tại",
+    semester_count_label: "học kỳ",
+    no_weeks_in_semester: "Chưa có thời khóa biểu cho học kỳ này."
   }
 };
 
